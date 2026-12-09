@@ -1,14 +1,20 @@
+/**
+ * VAD (Voice Activity Detection) - Stage 1
+ * LEFT NODE (Input): Raw PCM 16-bit audio stream (from Mic/Telephony).
+ * RIGHT NODE (Output): Boolean (Speech Active) & Float (Probability 0.0 - 1.0).
+ * PURPOSE: Filters out silence to save battery before passing to ASR.
+ */
 package com.example.pipeline
 
 /**
  * SileroVAD.kt
- * 
- * PURPOSE: 
+ *
+ * PURPOSE:
  * Voice Activity Detection (VAD) model wrapper.
- * 
+ *
  * WHY IT EXISTS:
- * Evaluates 100ms audio chunks to detect if a human is speaking. If there is silence, 
- * it prevents the massive ASR and NLP models from running, saving immense amounts 
+ * Evaluates 100ms audio chunks to detect if a human is speaking. If there is silence,
+ * it prevents the massive ASR and NLP models from running, saving immense amounts
  * of battery life on budget phones.
  */
 import android.content.Context
@@ -28,7 +34,8 @@ class SileroVAD(context: Context) {
     private var vadState: Array<Array<FloatArray>> = Array(2) { Array(1) { FloatArray(128) } }
 
     // Trailing silence and utterance state tracking
-    private var speechActive = false
+    var speechActive = false
+    var lastProb = 0f
     private var consecutiveSilenceChunks = 0
     var utteranceEnded = false
         private set
@@ -36,11 +43,13 @@ class SileroVAD(context: Context) {
     init {
         try {
             env = OrtEnvironment.getEnvironment()
-            val bytes = getModelBytes(context)
-            if (bytes != null) {
-                session = env?.createSession(bytes)
+            val modelBytes = getModelBytes(context)
+            if (modelBytes != null) {
+                // Load from byte array to enforce RAM-only IP protection
+                session = env?.createSession(modelBytes)
+                modelBytes.fill(0) // Wipe RAM
                 isModelLoaded = true
-                Log.d(TAG, "Silero VAD ONNX successfully loaded via byte array!")
+                Log.d(TAG, "Silero VAD ONNX successfully loaded via RAM byte array")
                 Log.d(TAG, "Silero VAD expected inputs: ${session?.inputNames}")
             } else {
                 Log.w(TAG, "Silero VAD ONNX model bytes were null. Fallback activated.")
@@ -58,6 +67,7 @@ class SileroVAD(context: Context) {
                 sum += sample * sample
             }
             val rms = kotlin.math.sqrt((sum / audioChunk.size).toDouble())
+            lastProb = rms.toFloat()
             // Dynamic voice threshold
             return rms > 0.012
         }
@@ -84,23 +94,41 @@ class SileroVAD(context: Context) {
                 "state" to stateTensor
             )
 
-            val outputs = sessionLocal.run(inputs)
-            val outputTensor = outputs[0] as OnnxTensor
-            @Suppress("UNCHECKED_CAST")
-            val outputFloat = ((outputTensor.value as? Array<FloatArray>)?.get(0)?.get(0)) ?: 0f
+            var outputs: ai.onnxruntime.OrtSession.Result? = null
+            try {
+                outputs = sessionLocal.run(inputs)
+                val outputTensor = outputs[0] as OnnxTensor
+                val rawOutput = outputTensor.value
+                val outputFloat = when (rawOutput) {
+                    is FloatArray -> rawOutput[0]
+                    is Array<*> -> {
+                        val first = rawOutput[0]
+                        if (first is FloatArray) first[0] else 0f
+                    }
+                    else -> 0f
+                }
 
-            val nextState = outputs[1] as OnnxTensor
-            @Suppress("UNCHECKED_CAST")
-            val nextStateVal = nextState.value as? Array<Array<FloatArray>>
-            if (nextStateVal != null) vadState = nextStateVal
+                lastProb = outputFloat
 
-            outputs.close()
-            inputTensor.close()
-            srTensor.close()
-            stateTensor.close()
+                val nextState = outputs[1] as OnnxTensor
+                val rawState = nextState.value
+                if (rawState is Array<*>) {
+                    try {
+                        @Suppress("UNCHECKED_CAST")
+                        vadState = rawState as Array<Array<FloatArray>>
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Failed to cast nextState to 3D float array: ${e.message}")
+                    }
+                }
 
-            // Return speech probability
-            outputFloat > 0.5f
+                // Return speech probability
+                outputFloat > 0.5f
+            } finally {
+                outputs?.close()
+                inputTensor.close()
+                srTensor.close()
+                stateTensor.close()
+            }
 
         } catch (e: Exception) {
             Log.e(TAG, "VAD Inference exception: ${e.message}, returning fallback.")
@@ -116,7 +144,7 @@ class SileroVAD(context: Context) {
 
     fun isSpeech(audioChunk: FloatArray): Boolean {
         val currentIsSpeech = evaluateSpeech(audioChunk)
-        
+
         if (currentIsSpeech) {
             speechActive = true
             consecutiveSilenceChunks = 0
@@ -147,6 +175,9 @@ class SileroVAD(context: Context) {
     fun close() {
         try {
             session?.close()
+            session = null
+            env?.close()
+            env = null
         } catch (e: Exception) {
             Log.e(TAG, "Error closing SileroVAD: ${e.message}")
         }
@@ -154,20 +185,20 @@ class SileroVAD(context: Context) {
 
     companion object {
         private const val TAG = "SileroVAD"
-        @Volatile private var modelBytes: ByteArray? = null
-        private val lock = Any()
 
         private fun getModelBytes(context: Context): ByteArray? {
-            synchronized(lock) {
-                if (modelBytes == null) {
-                    try {
-                        modelBytes = context.assets.open("models/silero_vad.ort").use { it.readBytes() }
-                        Log.i(TAG, "Loaded silero_vad.ort into shared static memory.")
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Failed to load silero_vad.ort: ${e.message}")
-                    }
+            try {
+                // V1.1_Updates Section 1: Secure Runtime Pipeline
+                // Decrypt directly to RAM array
+                return context.assets.open("models/silero_vad.ort.enc").use { input ->
+                    com.example.security.ModelCryptoManager.decryptModelToByteArray(
+                        input,
+                        "silero_vad.ort"
+                    )
                 }
-                return modelBytes
+            } catch (e: Exception) {
+                Log.e(TAG, "FATAL: Failed to load/decrypt silero_vad.ort: ${e.message}")
+                return null
             }
         }
     }

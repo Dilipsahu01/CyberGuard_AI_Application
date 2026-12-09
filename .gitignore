@@ -52,6 +52,10 @@ GoogleService-Info.plist
 *.bin
 *.pt
 *.pth
+*.enc
+*.zip
+tmp_aar/
+macrobenchmark/
 app/libs/
 
 # ── Python (pipeline_demo & tooling) ─────────────────────────────────────────
@@ -90,3 +94,25 @@ flowchart.txt
 .DS_Store?
 Thumbs.db
 ehthumbs.db
+.kotlin/
+
+# ── Untracked Scratch & Backup Files ──────────────────────────────────────────
+raw_models_backup/
+New_Dataset/
+server/server_bin
+server/server.log
+test_model*.py
+inf_test.txt
+internship-iitbombay.txt
+yc-application.txt
+10Aug.md
+ip.md
+security_audit_report.md
+docs/security_audit_report.artifact.md
+
+# ── Local Test Logs & Scratch ───────────────────────────────────────────────────
+myenv/
+*log.txt
+*log2.txt
+*debug.txt
+crash_buffer.txt

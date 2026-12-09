@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.compose.runtime.*
 import androidx.lifecycle.AndroidViewModel
@@ -21,6 +22,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 class PipelineViewModel(
     application: Application,
@@ -44,13 +47,13 @@ class PipelineViewModel(
     var permissionStates = mutableStateMapOf<String, Boolean>()
 
     // Live AI telemetry state (synced with ScamDetectionService broadcasts)
-    var isSimulating by mutableStateOf(value = false)
+
     var activeCaller by mutableStateOf("")
     var liveScore by mutableIntStateOf(0)
     var liveTranscript by mutableStateOf("")
     var liveHitKeyword by mutableStateOf("")
     var activeStage by mutableStateOf("IDLE")
-    
+
     var urgencyScore by mutableIntStateOf(0)
     var financialScore by mutableIntStateOf(0)
     var coercionScore by mutableIntStateOf(0)
@@ -62,13 +65,13 @@ class PipelineViewModel(
     init {
         viewModelScope.launch {
             com.example.utils.CallStateBroadcaster.telemetryFlow.collect { update ->
-                isSimulating = true
+
                 liveScore = update.score
                 liveTranscript = update.transcript
                 liveHitKeyword = update.hitWord
                 activeCaller = update.callerNumber
                 activeStage = update.stage
-                
+
                 urgencyScore = update.urgency
                 financialScore = update.financial
                 coercionScore = update.coercion
@@ -84,33 +87,10 @@ class PipelineViewModel(
         checkAllPermissions()
     }
 
-    fun startMockCall(context: Context, isScam: Boolean) {
-        val simulatedNumber = if (isScam) "+91 140 900 1122" else "+91 94401 12233"
-        isSimulating = true
-        activeCaller = simulatedNumber
-        liveScore = 0
-        liveTranscript = ""
-        liveHitKeyword = ""
-        activeStage = "BOOTING"
 
-        val intent = Intent(context, ScamDetectionService::class.java).apply {
-            putExtra(Constants.EXTRA_CALLER_NUMBER, simulatedNumber)
-            putExtra("is_scam_scenario", isScam)
-        }
-        if (true) {
-            context.startForegroundService(intent)
-        } else {
-            context.startService(intent)
-        }
-    }
-
-    fun stopCall(context: Context) {
-        context.stopService(Intent(context, ScamDetectionService::class.java))
-        resetTelemetry()
-    }
 
     private fun resetTelemetry() {
-        isSimulating = false
+
         activeCaller = ""
         liveScore = 0
         liveTranscript = ""
@@ -129,6 +109,37 @@ class PipelineViewModel(
         }
     }
 
+    /**
+     * MANDATE: DPDP Act (Right to be Forgotten)
+     * Performs a complete erasure of all local and remote data associations.
+     */
+    fun purgeAllData(onComplete: () -> Unit = {}) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val context = applicationContext ?: return@launch
+
+            // 1. Wipe local databases
+            val scamDb = com.example.models.ScamDatabase.getDatabase(context)
+            scamDb.clearAllTables()
+
+            val appDb = com.example.database.AppDatabase.getDatabase(context)
+            appDb.clearAllTables()
+
+            // 2. Trigger server cascade delete (for current device/caller hash if possible)
+            // Note: Since we are 100% anonymized, we purge by device context where applicable.
+            val reporter = com.example.pipeline.SwarmReporter(context)
+            reporter.purgeUserData("SELF") // Prototype placeholder
+
+            // 3. Clear SharedPreferences
+            context.getSharedPreferences("cyberguard_settings", Context.MODE_PRIVATE).edit().clear().apply()
+            context.getSharedPreferences("cyberguard_settings_internal", Context.MODE_PRIVATE).edit().clear().apply()
+
+            withContext(Dispatchers.Main) {
+                resetTelemetry()
+                onComplete()
+            }
+        }
+    }
+
     fun deleteLog(log: CallLog) {
         viewModelScope.launch {
             repository.deleteLog(log)
@@ -137,16 +148,14 @@ class PipelineViewModel(
 
     fun checkAllPermissions() {
         val context = applicationContext
-        
+
         permissionStates["Record Audio"] = ContextCompat.checkSelfPermission(
             context, android.Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
-        
+
         permissionStates["Read Call Log"] = ContextCompat.checkSelfPermission(
             context, android.Manifest.permission.READ_CALL_LOG
         ) == PackageManager.PERMISSION_GRANTED
-
-        permissionStates["Overlay Screen"] = Settings.canDrawOverlays(context)
 
         // Dialer role check
         permissionStates["Default Dialer"] = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

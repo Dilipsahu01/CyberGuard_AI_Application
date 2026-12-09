@@ -13,12 +13,19 @@ android {
 
   defaultConfig {
     applicationId = "com.example"
-    minSdk = 26
+    minSdk = 30
     targetSdk = 35
     versionCode = 1
     versionName = "1.0"
     ndk {
       abiFilters.add("arm64-v8a")
+    }
+
+    externalNativeBuild {
+      cmake {
+        cppFlags("-std=c++17")
+        abiFilters.add("arm64-v8a")
+      }
     }
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -51,18 +58,44 @@ android {
     compose = true
     buildConfig = true
   }
-  testOptions { unitTests { isIncludeAndroidResources = true } }
+  testOptions {
+    unitTests {
+      isIncludeAndroidResources = true
+      all {
+        it.jvmArgs("-Xshare:off")
+      }
+    }
+  }
   packaging {
     jniLibs {
+      useLegacyPackaging = true
       pickFirsts.add("**/libonnxruntime.so")
       pickFirsts.add("**/libc++_shared.so")
       pickFirsts.add("**/libonnxruntime4j_jni.so")
-      doNotStrip.add("**/libonnxruntime.so")
-      doNotStrip.add("**/libonnxruntime4j_jni.so")
+      keepDebugSymbols.add("**/libonnxruntime.so")
+      keepDebugSymbols.add("**/libonnxruntime4j_jni.so")
+    }
+    resources {
+      excludes.add("META-INF/LICENSE.md")
+      excludes.add("META-INF/LICENSE-notice.md")
+      excludes.add("META-INF/*")
     }
   }
   kotlinOptions {
     jvmTarget = "11"
+  }
+
+  externalNativeBuild {
+    cmake {
+      path = file("src/main/cpp/CMakeLists.txt")
+      version = "3.22.1"
+    }
+  }
+
+  sourceSets {
+    getByName("main") {
+      jniLibs.srcDir("src/main/cpp/openssl/libs")
+    }
   }
 }
 
@@ -85,7 +118,7 @@ dependencies {
   // implementation(libs.androidx.camera.lifecycle)
   // implementation(libs.androidx.camera.view)
   implementation(libs.androidx.compose.material.icons.core)
-  // implementation(libs.androidx.compose.material.icons.extended)
+  implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.androidx.compose.material3)
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.foundation)
@@ -98,9 +131,10 @@ dependencies {
   implementation(libs.androidx.lifecycle.runtime.compose)
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.lifecycle.viewmodel.compose)
-  // implementation(libs.androidx.navigation.compose)
+  implementation(libs.androidx.navigation.compose)
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
+  implementation(libs.sqlcipher.android)
   // implementation(libs.coil.compose)
   implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)
@@ -115,6 +149,7 @@ dependencies {
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)
   testImplementation(libs.junit)
+  testImplementation(libs.mockk)
   testImplementation(libs.kotlinx.coroutines.test)
   testImplementation(libs.robolectric)
   testImplementation(libs.roborazzi)
@@ -125,6 +160,8 @@ dependencies {
   androidTestImplementation(libs.androidx.espresso.core)
   androidTestImplementation(libs.androidx.junit)
   androidTestImplementation(libs.androidx.runner)
+  androidTestImplementation(libs.mockk.android)
+  androidTestImplementation(libs.androidx.uiautomator)
   debugImplementation(libs.androidx.compose.ui.test.manifest)
   debugImplementation(libs.androidx.compose.ui.tooling)
   "ksp"(libs.androidx.room.compiler)

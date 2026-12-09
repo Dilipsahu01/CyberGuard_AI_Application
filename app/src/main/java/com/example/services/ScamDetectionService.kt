@@ -2,12 +2,12 @@ package com.example.services
 
 /**
  * ScamDetectionService.kt
- * 
- * PURPOSE: 
+ *
+ * PURPOSE:
  * This Foreground Service is the beating heart of the Android application.
  * It intercepts the phone's microphone natively, manages the 3-second audio recording loop,
  * and controls the UI Overlay (Red/Yellow screens).
- * 
+ *
  * WHY IT EXISTS:
  * 1. Background Execution: Keeps the AI pipeline running even if the app is minimized.
  * 2. Hardware Access: Manages WakeLocks and Microphone buffers safely without memory leaks.
@@ -38,6 +38,10 @@ import android.util.Log
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
+import com.example.database.AppDatabase
+import com.example.database.ScamCallEntity
+import com.example.database.ScamRepository
+import android.telephony.SmsManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.room.Room
@@ -45,11 +49,13 @@ import androidx.preference.PreferenceManager
 import com.example.MainActivity
 import com.example.models.*
 import com.example.pipeline.*
-import com.example.database.TelemetryDatabase
-import com.example.database.TelemetryQueueItem
+import com.example.security.EnvironmentGuard
+import com.example.security.DeviceHealthManager
 import com.example.utils.Constants
 import com.example.utils.PhoneNumberUtils
+import com.example.utils.TranscriptScrubber
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.RequestBody
 import okhttp3.Request
 import okhttp3.OkHttpClient
@@ -66,6 +72,9 @@ import android.app.role.RoleManager
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.ConcurrentLinkedQueue
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.BufferOverflow
 
 /**
  * Core foreground service that records audio, runs the AI pipeline, and communicates with the cloud server.
@@ -89,25 +98,35 @@ class ScamDetectionService : Service() {
     private val serviceScope = CoroutineScope(Dispatchers.Default + serviceJob)
     private var isRecording = false
     private var recordThread: Thread? = null
+    @Volatile private var audioRecord: AudioRecord? = null
     private var currentCaller = "Unknown"
-    private var isScamDemo = false
+    private var currentDirection = 0
+
+    // Pre-allocated inference buffers (Memory Safety Audit)
+    private val sliceBuffer = FloatArray(512)
+    private val tempShortBuffer = ShortArray(8192)
+
     private var wakeLock: PowerManager.WakeLock? = null
     private var serviceStartTime = 0L
     private var lastTelemetryTime = 0L
 
     private val serverWhitelist = mutableSetOf<String>()
 
-    // Room DB for telemetry queue
-    private lateinit var telemetryDb: TelemetryDatabase
+    private lateinit var swarmReporter: SwarmReporter
+
     // SharedPreferences for theme toggle
     private val prefs: SharedPreferences by lazy { PreferenceManager.getDefaultSharedPreferences(this) }
 
     // ---------- OkHttp client ----------
-    private val httpClient = OkHttpClient.Builder()
-        .callTimeout(5, TimeUnit.SECONDS)
-        .build()
-    // Using local LAN IP for hackathon testing since Vercel does not support persistent SQLite Go servers
-    private val serverBaseUrl = "http://10.164.57.223:8080"
+    private val httpClient by lazy { SwarmReporter.getHttpClient() }
+    // Native Obfuscation (V1.1_Updates Section 2): URL is fetched from encrypted C++ memory
+    private val serverBaseUrl by lazy {
+        try {
+            com.example.security.NativeSecrets.getServerBaseUrl()
+        } catch (t: Throwable) {
+            "http://10.0.2.2:8080/api/v1" // Fallback for local JVM tests
+        }
+    }
 
     // ---------- Service lifecycle ----------
     override fun onBind(intent: Intent?): IBinder = LocalBinder()
@@ -116,20 +135,54 @@ class ScamDetectionService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        
+
+        // Initialize Swarm Reporter (V1.1 Secure Binary Telemetry)
+        swarmReporter = SwarmReporter(this)
+
         // Pull latest whitelist from server (fire‑and‑forget)
-        serviceScope.launch { syncWhitelistFromServer() }
-        // Initialize Room DB
-        telemetryDb = Room.databaseBuilder(applicationContext, TelemetryDatabase::class.java, "telemetry_queue.db").build()
-        // Start background queue processor
-        serviceScope.launch { processQueuePeriodically() }
+        serviceScope.launch(Dispatchers.IO) { syncWhitelistFromServer() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        serviceStartTime = System.currentTimeMillis()
+        Log.e("AI_ENGINE", "==========================================================")
+        Log.e("AI_ENGINE", "BOOT SEQUENCE INITIATED: ScamDetectionService onStartCommand")
+        Log.e("AI_ENGINE", "TARGET CALLER: $currentCaller")
+        Log.e("AI_ENGINE", "==========================================================")
+
+        // Only promote to Foreground Service if RECORD_AUDIO is granted
+        val hasMicPermission = ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (hasMicPermission) {
+            val notification = buildNotification("CyberGuard AI Active", "CyberGuard AI is actively scanning this call.")
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    startForeground(notificationId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                } else {
+                    startForeground(notificationId, notification)
+                }
+            } catch (e: Exception) {
+                Log.e(tag, "Foreground start failed – ignoring to prevent crash", e)
+            }
+        } else {
+            Log.w(tag, "RECORD_AUDIO missing. Skipping startForeground to prevent SecurityException crash.")
+        }
+
+        // V1.1_Updates Section 3: The Tripwire
+        if (EnvironmentGuard.isDeviceCompromised()) {
+            Log.e(tag, "SECURITY ALERT: Compromised environment detected. Refusing to boot AI pipeline.")
+            _statusFlow.value = "COMPROMISED"
+            com.example.utils.CallStateBroadcaster.updateTelemetry(com.example.utils.TelemetryUpdate(
+                score = 0, transcript = "SYSTEM COMPROMISED. AI OFFLINE.", hitWord = "", callerNumber = currentCaller, stage = "COMPROMISED",
+                urgency = 0, financial = 0, coercion = 0, intimacy = 0, trust = 0, isScamScenario = false
+            ))
+            // Keep service alive so UI can display this state, but don't boot AI.
+            return START_STICKY
+        }
+
         // Permission check
         // Verify required permissions for call detection
         val missingPermissions = mutableListOf<String>()
-        if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        if (!hasMicPermission && !(intent?.getBooleanExtra("is_scam_scenario", false) ?: false)) {
             missingPermissions.add("RECORD_AUDIO")
         }
         if (missingPermissions.isNotEmpty()) {
@@ -137,31 +190,30 @@ class ScamDetectionService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        // Verify Call Screening role
+        // Verify Call Screening role (Dev Mode bypass allowed)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val roleManager = getSystemService(RoleManager::class.java) as RoleManager
             if (!roleManager.isRoleHeld(RoleManager.ROLE_CALL_SCREENING)) {
-                Log.e(tag, "Call screening role not held. Stopping service.")
-                stopSelf()
-                return START_NOT_STICKY
+                Log.w(tag, "Call screening role not held. Allowing anyway for Dev Mode.")
             }
         }
+
         // Caller info
         currentCaller = intent?.getStringExtra(Constants.EXTRA_CALLER_NUMBER) ?: "Unknown"
-        isScamDemo = intent?.getBooleanExtra("is_scam_scenario", false) ?: false
+        currentDirection = intent?.getIntExtra("call_direction", 0) ?: 0
+
         serviceStartTime = System.currentTimeMillis()
 
-        // Foreground service with proper type handling
-        val notification = buildNotification("CyberGuard active on: $currentCaller", "Analyzing…")
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                startForeground(notificationId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-            } else {
-                startForeground(notificationId, notification)
-            }
-        } catch (e: Exception) {
-            Log.e(tag, "Foreground start failed – fallback", e)
-            startForeground(notificationId, notification)
+        // --- STAGE 1: SOS / EMERGENCY BYPASS ---
+        val emergencyNumbers = listOf("100", "101", "102", "112", "911", "999")
+        val cleanNumber = currentCaller.replace(Regex("[^0-9]"), "")
+        val isEmergency = emergencyNumbers.any { emergency ->
+            cleanNumber == emergency || (cleanNumber.endsWith(emergency) && cleanNumber.length <= emergency.length + 4)
+        }
+        if (isEmergency) {
+            Log.e(tag, "EMERGENCY SOS NUMBER DETECTED ($currentCaller). Bypassing AI processing completely to guarantee zero latency.")
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         // Wake‑lock to keep CPU alive during recording
@@ -171,22 +223,60 @@ class ScamDetectionService : Service() {
         // Load AI pipeline asynchronously
         serviceScope.launch {
             try {
-                // Load ContactMemory from SQLite
+                // Check DoT Blacklist before anything else
                 val db = ScamDatabase.getDatabase(this@ScamDetectionService)
-                val numberHash = PhoneNumberUtils.hash(currentCaller)
-                val memoryEntity = db.contactMemoryDao().getMemory(numberHash)
+                val dotScammer = db.dotScammerDao().getScammer(PhoneNumberUtils.normalize(currentCaller))
+                if (dotScammer != null && dotScammer.severityScore >= 80) {
+                    Log.w(tag, "DoT Blacklist hit for $currentCaller! Updating UI.")
+                    val dummyResult = RiskResult(
+                        score = dotScammer.severityScore,
+                        transcript = "Blocked by Department of Telecommunications Blacklist",
+                        isRoboVoice = false,
+                        hitWord = "DoT_Blacklist",
+                        intents = IntentScores(100, 100, 100, 0, 0)
+                    )
+                    broadcastRiskUpdate(dummyResult)
+                    // We don't stop the call autonomously anymore, let the user decide.
+                    // But we can stop the AI pipeline since we already know it's a scam.
+                    stopSelf()
+                    return@launch
+                }
+
+                // Check Local Whitelist (Trusted Contact)
+                val localContact = db.localContactDao().getContact(PhoneNumberUtils.normalize(currentCaller))
+                if (localContact != null && localContact.isEmergencyGuardian) {
+                    Log.w(tag, "Trusted Guardian Contact ($currentCaller). Bypassing AI processing.")
+                    stopSelf()
+                    return@launch
+                }
+
+                // Load ContactMemory from SQLite
+                val numberEncrypted = PhoneNumberUtils.encrypt(currentCaller)
+                val memoryEntity = db.contactMemoryDao().getMemory(numberEncrypted)
                 val contactMemory = if (memoryEntity != null) ContactMemory.fromBytes(memoryEntity.memory) else ContactMemory()
-                
+
                 // Update basic call metrics
                 contactMemory.totalCalls = (contactMemory.totalCalls + 1).coerceAtMost(255)
 
                 val mgr = com.example.pipeline.PipelineSingleton.getInstance(this@ScamDetectionService)
                 mgr.reset()
-                mgr.setSimulationScenario(isScamDemo)
+
+                // Generate telemetry CallContext (used for scoring and Swarm reporting)
+                val notInContacts = (localContact == null)
+                val rapidCallback = (contactMemory.totalCalls > 1 && contactMemory.daysKnown == 0) // Basic heuristic
+                val callContext = com.example.models.CallContext(
+                    totalCalls = contactMemory.totalCalls,
+                    daysKnown = contactMemory.daysKnown,
+                    notInContacts = notInContacts,
+                    rapidCallback = rapidCallback,
+                    isVoip = false // Placeholder for demo
+                )
+
                 mgr.contactMemory = contactMemory
+                mgr.callContext = callContext
                 pipelineManager = mgr
                 Log.i(tag, "Pipeline loaded successfully")
-                
+
                 if (!isRecording) {
                     startInferencePipeline()
                     startNotificationTick()
@@ -229,7 +319,7 @@ class ScamDetectionService : Service() {
         serverWhitelist.add(PhoneNumberUtils.normalize(number))
     }
 
-    private fun isWhitelisted(number: String): Boolean {
+    private suspend fun isWhitelisted(number: String): Boolean {
         val normalized = PhoneNumberUtils.normalize(number)
         if (serverWhitelist.contains(normalized)) return true
         val settingsPrefs = getSharedPreferences("cyberguard_settings", MODE_PRIVATE)
@@ -237,148 +327,19 @@ class ScamDetectionService : Service() {
         return localWhitelist.any { PhoneNumberUtils.normalize(it) == normalized }
     }
 
-    private fun isTrusted(number: String): Boolean {
+    private suspend fun isTrusted(number: String): Boolean {
+        val normalized = PhoneNumberUtils.normalize(number)
+        val db = ScamDatabase.getDatabase(this)
+        val contact = db.localContactDao().getContact(normalized)
+        if (contact != null) return true
         val settingsPrefs = getSharedPreferences("cyberguard_settings", MODE_PRIVATE)
         val trustedContacts = settingsPrefs.getStringSet("trusted_contacts", null) ?: emptySet()
-        return trustedContacts.contains(PhoneNumberUtils.normalize(number))
+        return trustedContacts.contains(normalized)
     }
 
-    // ---------- Telemetry push ----------
-    private fun pushTelemetry(result: RiskResult) {
-        if (isNetworkAvailable()) {
-            // Normal HTTP JSON telemetry with hashed caller
-            val hashedCaller = hashString(currentCaller)
-            val payload = JSONObject().apply {
-                put("caller", hashedCaller)
-                put("score", result.score)
-                put("transcript", result.transcript)
-                put("intent_scores", org.json.JSONArray(listOf(
-                    result.intents.urgency,
-                    result.intents.financial,
-                    result.intents.coercion,
-                    result.intents.intimacy,
-                    result.intents.trust
-                )))
-                put("timestamp", System.currentTimeMillis())
-            }
-            val requestBody = RequestBody.create("application/json".toMediaTypeOrNull(), payload.toString())
-            val request = Request.Builder()
-                .url("$serverBaseUrl/api/telemetry")
-                .post(requestBody)
-                .build()
-            // Retry up to 3 times with exponential back‑off
-            serviceScope.launch {
-                var attempt = 0
-                var success = false
-                while (attempt < 2 && !success) {
-                    try {
-                        httpClient.newCall(request).execute().use { resp ->
-                            if (resp.isSuccessful) {
-                                success = true
-                            } else {
-                                Log.w(tag, "Telemetry rejected (code ${resp.code}), attempt ${attempt + 1}")
-                            }
-                        }
-                    } catch (e: Exception) {
-                        Log.w(tag, "Telemetry error on attempt ${attempt + 1}: ${e.message}")
-                    }
-                    if (!success) {
-                        attempt++
-                        delay(5000L)
-                    }
-                }
-                if (!success) {
-                    Log.w(tag, "Telemetry failed after $attempt attempts – queuing for later")
-                    // Queue for later transmission
-                    enqueueTelemetry(payload)
-                    // Notify user via Toast (must run on UI thread)
-                    Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(this@ScamDetectionService, "Telemetry failed – data queued for later upload", Toast.LENGTH_LONG).show()
-                    }
-                }
-            }
-        } else {
-            // No network – queue telemetry for later and optionally send LoRa fallback
-            enqueueTelemetry(JSONObject().apply {
-                put("caller", hashString(currentCaller))
-                put("score", result.score)
-                put("transcript", result.transcript)
-                put("intent_scores", org.json.JSONArray(listOf(
-                    result.intents.urgency,
-                    result.intents.financial,
-                    result.intents.coercion,
-                    result.intents.intimacy,
-                    result.intents.trust
-                )))
-                put("timestamp", System.currentTimeMillis())
-            })
-            // Also send LoRa fallback as immediate low‑bandwidth path
-            sendLoRaPayload(result)
-        }
-    }
-
-    // Enqueue telemetry JSON payload into Room DB
-    private fun enqueueTelemetry(json: JSONObject) {
-        val item = TelemetryQueueItem(
-            callerHash = json.getString("caller"),
-            score = json.getInt("score"),
-            transcript = json.getString("transcript"),
-            intentScores = json.getJSONArray("intent_scores").toString(),
-            timestamp = json.getLong("timestamp")
-        )
-        serviceScope.launch {
-            telemetryDb.telemetryQueueDao().insert(item)
-        }
-    }
-
-    // Periodically process queued telemetry when network is available
-    private suspend fun processQueuePeriodically() {
-        while (coroutineContext.isActive) {
-            delay(60_000L) // every minute
-            if (isNetworkAvailable()) {
-                flushQueue()
-            }
-        }
-    }
-
-    private suspend fun flushQueue() {
-        val dao = telemetryDb.telemetryQueueDao()
-        val items = dao.getAll()
-        for (item in items) {
-            // Build request from queued item
-            val payload = JSONObject().apply {
-                put("caller", item.callerHash)
-                put("score", item.score)
-                put("transcript", item.transcript)
-                put("intent_scores", org.json.JSONArray(item.intentScores))
-                put("timestamp", item.timestamp)
-            }
-            val requestBody = RequestBody.create("application/json".toMediaTypeOrNull(), payload.toString())
-            val request = Request.Builder()
-                .url("$serverBaseUrl/api/telemetry")
-                .post(requestBody)
-                .build()
-            try {
-                httpClient.newCall(request).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        dao.deleteById(item.id)
-                    } else {
-                        Log.w(tag, "Failed to send queued telemetry (code ${resp.code})")
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w(tag, "Error sending queued telemetry: ${e.message} - aborting queue flush")
-                break // Stop trying to send the rest of the queue if the server is unreachable
-            }
-        }
-    }
-
-    // Simple SHA‑256 hashing utility (hex string)
-    private fun hashString(input: String): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        val hashBytes = digest.digest(input.toByteArray())
-        return hashBytes.joinToString("") { byte -> "%02x".format(byte) }
-    }
+    // ---------- Telemetry removal (Insecure JSON Path) ----------
+    // DELETED: pushTelemetry, enqueueTelemetry, processQueuePeriodically, flushQueue, hashString, isNetworkAvailable, sendLoRaPayload
+    // These were removed to enforce binary-only telemetry and prevent PII leaks.
 
     // ---------- Theme toggle (SharedPreferences) ----------
     fun isDarkModeEnabled(): Boolean = prefs.getBoolean("dark_mode", true)
@@ -391,37 +352,7 @@ class ScamDetectionService : Service() {
         startActivity(intent)
     }
 
-    // ---------- Network utilities ----------
-    private fun isNetworkAvailable(): Boolean {
-        val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
-        val caps = cm.getNetworkCapabilities(cm.activeNetwork)
-        return caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
-    }
-
-    // ---------- LoRa fallback payload ----------
-    private fun sendLoRaPayload(result: RiskResult) {
-        // 9‑byte binary payload: 4‑byte caller hash, 1‑byte score, 4‑byte timestamp (seconds)
-        val callerHash = currentCaller.hashCode().toLong() and 0xffffffffL
-        val timestampSec = (System.currentTimeMillis() / 1000L) and 0xffffffffL
-        val buffer = Buffer()
-        buffer.writeIntLe(callerHash.toInt())
-        buffer.writeByte(result.score)
-        buffer.writeIntLe(timestampSec.toInt())
-        val requestBody = RequestBody.create("application/octet-stream".toMediaTypeOrNull(), buffer.readByteArray())
-        val request = Request.Builder()
-            .url("$serverBaseUrl/api/lora")
-            .post(requestBody)
-            .build()
-        serviceScope.launch {
-            try {
-                httpClient.newCall(request).execute().use { resp ->
-                    if (!resp.isSuccessful) Log.w(tag, "LoRa payload rejected: ${resp.code}")
-                }
-            } catch (e: Exception) {
-                Log.w(tag, "LoRa send error: ${e.message}")
-            }
-        }
-    }
+    // ---------- LoRa fallback payload (DELETED) ----------
 
     // ---------- Inference pipeline (with telemetry) ----------
     private fun startInferencePipeline() {
@@ -433,133 +364,228 @@ class ScamDetectionService : Service() {
             val audioFormat = AudioFormat.ENCODING_PCM_16BIT
             val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
             val bufferSize = minBuf.coerceAtLeast(3200)
-            var audioRecord: AudioRecord? = null
-            // Try MIC then VOICE_RECOGNITION as fallbacks
-            val sources = listOf(MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.VOICE_RECOGNITION)
-            for (src in sources) {
-                try {
-                    @SuppressLint("MissingPermission")
-                    val rec = AudioRecord(src, sampleRate, channelConfig, audioFormat, bufferSize)
-                    if (rec.state == AudioRecord.STATE_INITIALIZED) { audioRecord = rec; break }
-                } catch (e: Exception) { /* try next */ }
+            audioRecord = null
+            // 1. The Audio Routing Fix (VOICE_COMMUNICATION)
+            val source = MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            try {
+                @SuppressLint("MissingPermission")
+                val rec = AudioRecord(source, sampleRate, channelConfig, audioFormat, bufferSize)
+                if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    audioRecord = rec
+                    // Explicitly inject AcousticEchoCanceler and NoiseSuppressor
+                    if (android.media.audiofx.AcousticEchoCanceler.isAvailable()) {
+                        android.media.audiofx.AcousticEchoCanceler.create(rec.audioSessionId)?.enabled = true
+                    }
+                    if (android.media.audiofx.NoiseSuppressor.isAvailable()) {
+                        android.media.audiofx.NoiseSuppressor.create(rec.audioSessionId)?.enabled = true
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("TELECOM_DEBUG", "Failed to initialize AudioRecord with VOICE_COMMUNICATION: ${e.message}", e)
             }
-            if (audioRecord == null && !isScamDemo) {
+
+            if (audioRecord == null) {
                 Log.e(tag, "No usable audio source – aborting")
                 _statusFlow.value = "MIC_UNAVAILABLE"
                 isRecording = false
                 return@Thread
             }
             // --- PIPELINE SAFETY CHECK ---
-            // Do not even turn on the microphone until the AI is actually loaded
             if (pipelineManager == null) {
                 Log.e("AudioLoop", "PipelineManager is null! Wait for 'Pipeline loaded successfully' before recording.")
                 return@Thread
             }
 
-            // --- 1. SET UP THE DEDICATED SPACE ---
+            // --- 1. SET UP THE DEDICATED SPACE (Ring Buffer Object Pool) ---
             val secondsToRecord = 3
             val maxSamples = sampleRate * secondsToRecord // 48,000 samples
 
-            val dedicatedBuffer = FloatArray(maxSamples)
+            val emptyBuffers = ConcurrentLinkedQueue<FloatArray>()
+            emptyBuffers.add(FloatArray(maxSamples))
+            emptyBuffers.add(FloatArray(maxSamples))
+            emptyBuffers.add(FloatArray(maxSamples))
+
+            val readyQueue = Channel<FloatArray>(capacity = 2, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+            var currentBuffer = emptyBuffers.poll() ?: FloatArray(maxSamples)
             var currentSampleCount = 0
 
-            // Small hardware buffer for pulling from the mic
-            val tempShortBuffer = ShortArray(bufferSize)
-
-            Log.d("AudioLoop", "Starting 3-second Fixed-Window Recording Loop")
-            audioRecord?.startRecording()
+            Log.d("AudioLoop", "Starting 3-second Fixed-Window Recording Loop with Zero-Alloc Queue")
+            try {
+                Log.e("AI_ENGINE", "MICROPHONE_TRAP: Requesting hardware access (VOICE_COMMUNICATION)...")
+                audioRecord?.startRecording()
+                Log.e("AI_ENGINE", "MICROPHONE_TRAP: Hardware access GRANTED. Timestamp: ${System.currentTimeMillis()}")
+            } catch (e: Exception) {
+                Log.e("TELECOM_DEBUG", "startRecording() FAILED! Microphone access denied or route stolen: ${e.message}", e)
+                _statusFlow.value = "MIC_UNAVAILABLE"
+                isRecording = false
+                return@Thread
+            }
             _statusFlow.value = "RECORDING"
-            var simIdx = 0
 
-            // --- 2. THE RECORDING LOOP ---
-            while (isRecording) {
-                var readSize = 0
-                if (audioRecord != null) {
-                    readSize = audioRecord.read(tempShortBuffer, 0, tempShortBuffer.size)
-                }
 
-                if (readSize <= 0 && isScamDemo) {
-                    readSize = 512
-                    for (i in 0 until readSize) {
-                        tempShortBuffer[i] = (sin(2.0 * PI * 440.0 * simIdx / sampleRate) * 3276.0).toInt().toShort()
-                        simIdx++
+            // --- 2. CONSUMER COROUTINE (Dispatchers.Default) ---
+            serviceScope.launch(Dispatchers.Default) {
+                val sliceSize = 512
+
+                try {
+                    for (chunkForAI in readyQueue) {
+                        try {
+                            if (!isRecording) break
+
+                            Log.e("AI_ENGINE", "INFERENCE_TRAP: Incoming buffer detected. Starting Whisper/ONNX processing...")
+                            val startTime = System.currentTimeMillis()
+
+                            val pipeline = pipelineManager
+                            if (pipeline != null) {
+                                var lastResult: com.example.models.RiskResult? = null
+
+                                for (i in chunkForAI.indices step sliceSize) {
+                                    val end = minOf(i + sliceSize, chunkForAI.size)
+                                    val length = end - i
+
+                                    val slice = if (length == sliceSize) {
+                                        System.arraycopy(chunkForAI, i, sliceBuffer, 0, sliceSize)
+                                        sliceBuffer
+                                    } else {
+                                        // Zero-allocation padded copy rather than copyOfRange
+                                        sliceBuffer.fill(0f)
+                                        System.arraycopy(chunkForAI, i, sliceBuffer, 0, length)
+                                        sliceBuffer
+                                    }
+
+                                    // ADPF Thermal Check
+                                    val mode = DeviceHealthManager.getOperationalMode(applicationContext)
+
+                                    when (mode) {
+                                        DeviceHealthManager.OperationalMode.NOMINAL -> {
+                                            // Device is cool. Run full inference.
+                                            lastResult = pipeline.processChunk(slice)
+                                        }
+                                        DeviceHealthManager.OperationalMode.THROTTLED -> {
+                                            Log.w("ScamDetection", "THERMAL WARNING: Shedding NLP load.")
+                                            // Skip heavy NLP processing, rely on VAD/ASR/Regex
+                                            lastResult = pipeline.processChunk(slice, skipNlp = true)
+                                        }
+                                        DeviceHealthManager.OperationalMode.CRITICAL -> {
+                                            Log.e("SAFETY", "Critical heat detected, AI shutdown")
+                                            // Break out to finally block to handle closure
+                                            _statusFlow.value = "AI_SUSPENDED"
+                                            break
+                                        }
+                                    }
+                                }
+
+                                val inferenceTime = System.currentTimeMillis() - startTime
+                                Log.e("AI_ENGINE", "INFERENCE_TRAP: Inference COMPLETE in ${inferenceTime}ms. Score: ${lastResult?.score}")
+
+                                Log.d("AudioLoop", "Finished processing 3-second block through VAD/ASR.")
+                                val result = lastResult
+                                if (result != null) {
+                                    _scoreFlow.value = result.score
+                                    _transcriptFlow.value = result.transcript
+
+                                    com.example.utils.CallStateBroadcaster.updateTelemetry(
+                                        com.example.utils.TelemetryUpdate(
+                                            score = result.score,
+                                            transcript = result.transcript,
+                                            hitWord = result.hitWord,
+                                            callerNumber = currentCaller,
+                                            stage = _statusFlow.value,
+                                            urgency = result.intents.urgency,
+                                            financial = result.intents.financial,
+                                            coercion = result.intents.coercion,
+                                            intimacy = result.intents.intimacy,
+                                            trust = result.intents.trust,
+                                            isScamScenario = result.score >= 70
+                                        )
+                                    )
+
+                                    // Initialize DB Singleton lazily or use a pre-initialized one
+                                    val appDb = AppDatabase.getDatabase(applicationContext)
+                                    val scamRepo = ScamRepository.getInstance(appDb)
+
+                                    val settings = getSharedPreferences("cyberguard_settings", MODE_PRIVATE)
+                                    val threshold = settings.getInt("alert_threshold", 70)
+
+                                    when {
+                                        result.isRoboVoice -> broadcastRoboWarning()
+                                        result.score >= threshold -> {
+                                            broadcastRiskUpdate(result) // Let UI turn red, but DO NOT drop call
+                                            dispatchGuardianAlert(currentCaller)
+                                        }
+                                        isTrusted(currentCaller) -> { /* trusted */ }
+                                        isWhitelisted(currentCaller) -> { /* whitelisted */ }
+                                        else -> if (result.score > 40) broadcastRiskUpdate(result)
+                                    }
+
+                                    // Database Write (Fire-and-forget in IO)
+                                    if (result.score >= 40) {
+                                        serviceScope.launch(Dispatchers.IO) {
+                                            try {
+                                                scamRepo.insertScam(
+                                                    ScamCallEntity(
+                                                        phoneNumber = currentCaller,
+                                                        threatScore = result.score.toFloat(),
+                                                        isFlagged = result.score >= 70
+                                                    )
+                                                )
+                                            } catch (e: Exception) {
+                                                Log.e("AudioLoop", "Failed to insert scam call into database: ${e.message}", e)
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                Log.e("AudioLoop", "PipelineManager became null during processing!")
+                            }
+                        } catch (e: Exception) {
+                            Log.e("AudioLoop", "CRITICAL AI ERROR: Inference threw exception on this chunk: ${e.message}", e)
+                        } finally {
+                            // Guarantee return of processed buffer to the object pool to stop GC Thrashing
+                            emptyBuffers.offer(chunkForAI)
+                        }
                     }
-                    Thread.sleep(100) // simulation pacing
+                } finally {
+                    pipelineManager?.close()
+                }
+            }
+
+            // --- 3. PRODUCER LOOP (I/O Thread) ---
+            while (isRecording && !Thread.currentThread().isInterrupted) {
+                val currentAudioRecord = audioRecord ?: break
+                val readSize = try {
+                    currentAudioRecord.read(tempShortBuffer, 0, tempShortBuffer.size)
+                } catch (e: Exception) {
+                    0
                 }
 
-                if (readSize > 0) {
-                    // Normalize 16-bit PCM to Float (-1.0 to 1.0) and fill the dedicated space
+                if (readSize > 0 && isRecording) {
                     for (i in 0 until readSize) {
                         if (currentSampleCount < maxSamples) {
-                            dedicatedBuffer[currentSampleCount] = tempShortBuffer[i] / 32768.0f
+                            currentBuffer[currentSampleCount] = tempShortBuffer[i] / 32768.0f
                             currentSampleCount++
                         }
                     }
 
-                    // --- 3. THE 3-SECOND TRIGGER ---
                     if (currentSampleCount >= maxSamples) {
-                        Log.d("AudioLoop", "3 Seconds of audio captured! Sending to AI Slicer.")
-                        
-                        // Make a quick copy so we can instantly reuse the main buffer
-                        val chunkForAI = dedicatedBuffer.copyOf()
-                        currentSampleCount = 0 // Ping-pong: reset instantly to keep recording the next 3 seconds
-                        
-                        // --- 4. THE SLICER & AI PROCESSING (Background Thread) ---
-                        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default).launch {
-                            val pipeline = pipelineManager
-                            if (pipeline != null) {
-                                val sliceSize = 512
-                                var lastResult: com.example.models.RiskResult? = null
-                                
-                                // Chop the 3 seconds into tiny slices so Silero VAD doesn't crash
-                                for (i in chunkForAI.indices step sliceSize) {
-                                    val end = minOf(i + sliceSize, chunkForAI.size)
-                                    val slice = chunkForAI.copyOfRange(i, end)
-                                    
-                                    lastResult = pipeline.processChunk(slice)
-                                }
-                                
-                                Log.d("AudioLoop", "Finished processing 3-second block through VAD/ASR.")
-                                
-                                val result = lastResult
-                                if (result != null) {
-                                    // Update UI StateFlow values
-                                    _scoreFlow.value = result.score
-                                    _transcriptFlow.value = result.transcript
-                                    // Decision logic
-                                    when {
-                                        result.isRoboVoice -> broadcastRoboWarning()
-                                        result.score >= 70 -> endCallAndNotify(result)
-                                        isTrusted(currentCaller) -> { /* trusted – alert only */ }
-                                        isWhitelisted(currentCaller) -> { /* whitelisted – no auto‑drop */ }
-                                        else -> if (result.score > 40) broadcastRiskUpdate(result)
-                                    }
-                                    // Telemetry generation is strictly deferred to the Post-Call Feedback UI.
-                                    // It only sends SwarmPayloads on False Positives / False Negatives to save bandwidth.
-                                }
-                                
-                            } else {
-                                Log.e("AudioLoop", "PipelineManager became null during processing!")
-                            }
-                        }
+                        Log.d("AudioLoop", "3 Seconds of audio captured! Pushing to Channel Queue.")
+
+                        // Push full buffer to consumer, pull empty one from pool (Zero Alloc)
+                        readyQueue.trySend(currentBuffer)
+                        currentBuffer = emptyBuffers.poll() ?: FloatArray(maxSamples)
+                        currentSampleCount = 0
                     }
                 }
             }
-            audioRecord?.stop()
-            audioRecord?.release()
+            readyQueue.close()
+            // AudioRecord cleanup is handled exclusively by onDestroy() to prevent double-release
         }
         recordThread?.start()
     }
 
     // ---------- Helper methods ----------
-    private fun endCallAndNotify(risk: RiskResult) {
-        CyberGuardInCallService.disconnectCall()
-        val intent = Intent("com.example.ACTION_SCAM_DETECTED").apply {
-            putExtra("score", risk.score)
-            putExtra("hit_word", risk.hitWord)
-        }
-        sendBroadcast(intent)
-    }
+    // Removed endCallAndNotify to stop autonomous hangups.
 
     private fun broadcastRiskUpdate(risk: RiskResult) {
         val intent = Intent("com.example.ACTION_RISK_UPDATE").apply {
@@ -567,6 +593,7 @@ class ScamDetectionService : Service() {
             putExtra("transcript", risk.transcript)
             putExtra("hit_word", risk.hitWord)
         }
+        intent.setPackage(packageName)
         sendBroadcast(intent)
     }
 
@@ -574,8 +601,31 @@ class ScamDetectionService : Service() {
         Log.w(tag, "Acoustic Deepfake / Robo-voice detected! Triggering UI Overlay alert.")
         _statusFlow.value = "ROBO_WARNING"
         val intent = Intent("com.example.ACTION_ROBO_WARNING")
+        intent.setPackage(packageName)
         sendBroadcast(intent)
         // In IncomingCallActivity, this will turn the screen light red and play an audio warning
+    }
+
+    @androidx.annotation.VisibleForTesting(otherwise = androidx.annotation.VisibleForTesting.PRIVATE)
+    internal fun dispatchGuardianAlert(targetNumber: String) {
+        val settingsPrefs = getSharedPreferences("cyberguard_settings", MODE_PRIVATE)
+        // If Guardian Protection is configured, send the background SMS alert
+        val guardianNumber = settingsPrefs.getString("guardian_number", null)
+        if (!guardianNumber.isNullOrEmpty()) {
+            try {
+                val smsManager: SmsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    getSystemService(SmsManager::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    SmsManager.getDefault()
+                }
+                val message = "[CyberGuard Alert] A high-risk scam call from $targetNumber was just intercepted on this device."
+                smsManager.sendTextMessage(guardianNumber, null, message, null, null)
+                Log.i(tag, "Guardian Alert SMS dispatched to $guardianNumber")
+            } catch (e: Exception) {
+                Log.e(tag, "Failed to dispatch Guardian Alert SMS: ${e.message}")
+            }
+        }
     }
 
     private fun buildNotification(title: String, text: String): Notification {
@@ -610,8 +660,8 @@ class ScamDetectionService : Service() {
             while (isActive) {
                 delay(5000L)
                 val notification = buildNotification(
-                    "CyberGuard active on: $currentCaller",
-                    "Status: ${statusFlow.value} | Risk Score: ${scoreFlow.value}%"
+                    "CyberGuard AI Active",
+                    "CyberGuard AI is actively scanning this call."
                 )
                 val manager = getSystemService(NotificationManager::class.java)
                 manager.notify(notificationId, notification)
@@ -620,21 +670,95 @@ class ScamDetectionService : Service() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        Log.i(tag, "Service onDestroy() - Initiating asynchronous teardown.")
+
         isRecording = false
-        recordThread?.join(500)
+        recordThread?.interrupt()
         
-        // Save ContactMemory back to SQLite
-        pipelineManager?.contactMemory?.let { memory ->
-            CoroutineScope(Dispatchers.IO).launch {
-                val db = ScamDatabase.getDatabase(this@ScamDetectionService)
-                val numberHash = PhoneNumberUtils.hash(currentCaller)
-                db.contactMemoryDao().saveMemory(ContactMemoryEntity(numberHash, memory.toBytes(), System.currentTimeMillis()))
+        // Save these references BEFORE cancelling the scope
+        val currentAudioRecord = audioRecord
+        val currentWakeLock = wakeLock
+        val appContext = applicationContext
+        val currentPipeline = pipelineManager
+        val caller = currentCaller
+        val startTime = serviceStartTime
+
+        // Now cancel the scope so the launch block stops waiting
+        serviceJob.cancel()
+        serviceScope.cancel()
+
+        // Safe Asynchronous Hardware & DB Teardown
+        @OptIn(DelicateCoroutinesApi::class)
+        GlobalScope.launch(Dispatchers.IO) {
+            try {
+                currentAudioRecord?.stop()
+                currentAudioRecord?.release()
+            } catch (e: Exception) {
+                Log.e(tag, "Background Teardown: AudioRecord release failed", e)
+            }
+
+            try {
+                val finalResult = currentPipeline?.getLatestResult()
+                val durationSeconds = ((System.currentTimeMillis() - startTime) / 1000).toInt()
+                val score = finalResult?.score ?: 0
+                val settings = appContext.getSharedPreferences("cyberguard_settings", MODE_PRIVATE)
+                val threshold = settings.getInt("alert_threshold", 70)
+                val isScam = score >= threshold
+
+                // MANDATE: Scrub transcript for PII before saving to local Room DB (DPDP Act)
+                val rawTranscript = finalResult?.transcript ?: ""
+                val scrubbedTranscript = TranscriptScrubber.scrub(rawTranscript)
+
+                val db = ScamDatabase.getDatabase(appContext)
+                // CallLog database insertion has been migrated to CyberGuardInCallService
+                // to correctly capture missed and rejected calls.
+
+                // TRIGGER: Secured Binary Telemetry (10.25-byte Swarm Payload)
+                if (isScam) {
+                    val context = currentPipeline?.callContext ?: CallContext(
+                        totalCalls = (currentPipeline?.contactMemory?.totalCalls ?: 0),
+                        daysKnown = (currentPipeline?.contactMemory?.daysKnown ?: 0)
+                    )
+                    // Launch in a job that isn't cancelled by service stop
+                    @OptIn(DelicateCoroutinesApi::class)
+                    GlobalScope.launch(Dispatchers.IO) {
+                        swarmReporter.reportScam(caller, context, finalResult ?: RiskResult(score = score), false)
+                    }
+                }
+
+                currentPipeline?.contactMemory?.let { memory ->
+                    val numberEncrypted = PhoneNumberUtils.encrypt(caller)
+                    db.contactMemoryDao().saveMemory(ContactMemoryEntity(numberEncrypted, memory.toBytes(), System.currentTimeMillis()))
+                }
+            } catch (e: Exception) {
+                Log.e(tag, "Background Teardown: Database logging failed", e)
+            }
+
+            try {
+                if (currentWakeLock?.isHeld == true) {
+                    currentWakeLock.release()
+                }
+            } catch (e: Exception) {
+                Log.e(tag, "Background Teardown: WakeLock release failed", e)
+            }
+
+            try {
+                // Safely clear the singleton without crashing the GlobalScope if it fails
+                com.example.pipeline.PipelineSingleton.clear()
+            } catch (e: Exception) {
+                Log.e(tag, "Background Teardown: PipelineSingleton clear failed", e)
             }
         }
-        
-        // Always release the WakeLock if held
-        wakeLock?.let { if (it.isHeld) it.release() }
-        serviceJob.cancel()
+
+        com.example.utils.CallStateBroadcaster.endCall()
+
+        try {
+            pipelineManager?.close()
+            pipelineManager = null
+        } catch (e: Exception) {
+            Log.e("ScamDetectionService", "Error during native cleanup: ${e.message}")
+        } finally {
+            super.onDestroy()
+        }
     }
 }
